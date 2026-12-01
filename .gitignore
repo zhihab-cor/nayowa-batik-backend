@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Model weights (>100 MB, diunduh otomatis saat startup)
+models/*.pkl
+models/*.tmp
+*.pkl
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+*.log
+.env
