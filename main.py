@@ -79,7 +79,7 @@ def process_frame(req: ProcessRequest):
             raise HTTPException(503, detail=f"Model error: {vto_core.model_error}")
         raise HTTPException(503, detail="Model sedang dimuat, coba lagi sebentar...")
 
-    t0 = time.time()
+    t0 = time.perf_counter()
 
     try:
         _, b64data = req.image.split(",", 1) if "," in req.image else ("", req.image)
@@ -90,15 +90,29 @@ def process_frame(req: ProcessRequest):
             raise ValueError("Gambar tidak valid")
     except Exception as e:
         raise HTTPException(400, detail=f"Invalid image: {e}")
+    t_dec = time.perf_counter()
 
     try:
         result_frame, detected = vto_core.process_frame_image(frame, req.batik)
     except Exception as e:
         raise HTTPException(400, detail=f"Invalid batik: {e}")
+    t_proc = time.perf_counter()
 
     _, buf = cv2.imencode(".jpg", result_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     result_b64 = "data:image/jpeg;base64," + base64.b64encode(buf).decode()
-    latency = round((time.time() - t0) * 1000, 1)
+    t_end = time.perf_counter()
+
+    decode_ms = (t_dec - t0) * 1000
+    encode_ms = (t_end - t_proc) * 1000
+    latency = round((t_end - t0) * 1000, 1)
+    fps = (1000.0 / latency) if latency > 0 else 0.0
+    tm = vto_core.last_timings
+    print(
+        f"[VTO][PERF] det={detected} | dec={decode_ms:.1f}ms res={tm['resize_ms']:.1f}ms "
+        f"infer={tm['infer_ms']:.1f}ms ext={tm['extract_ms']:.1f}ms vto={tm['vto_ms']:.1f}ms "
+        f"enc={encode_ms:.1f}ms | total={latency:.1f}ms ({fps:.1f} FPS)",
+        flush=True,
+    )
 
     return ProcessResponse(
         result=result_b64,

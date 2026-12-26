@@ -5,6 +5,7 @@ Digunakan bersama oleh server.py (built-in HTTP) dan main.py (FastAPI).
 
 import os
 import sys
+import time
 import traceback
 import urllib.request
 
@@ -30,7 +31,6 @@ for path in (BASE_DIR, DENSEPOSE_DIR, DETECTRON2_DIR):
 from detectron2.config import get_cfg
 from detectron2.engine import DefaultPredictor
 from densepose import add_densepose_config
-from densepose.vis.extractor import DensePoseResultExtractor
 
 # ── Konfigurasi aset & model ─────────────────────────────────────────────────
 MODEL_FILENAME = "model_final_162be9.pkl"
@@ -53,6 +53,9 @@ CONFIG_PATH = (
 
 # ── Bagian tubuh untuk baju (1-2: Torso, 15-22: Lengan) ─────────────────────
 CLOTH_PARTS = {1, 2, 15, 16, 17, 18, 19, 20, 21, 22}
+CLOTH_LUT = np.zeros(25, dtype=np.uint8)
+for _part in CLOTH_PARTS:
+    CLOTH_LUT[_part] = 1
 
 # ── Parameter rendering ──────────────────────────────────────────────────────
 BUMP_STRENGTH = 1.8
@@ -63,7 +66,10 @@ SHININESS = 24
 FABRIC_STR = 0.05
 OPACITY = 0.95
 SHADOW_MIX = 0.25
-INFER_WIDTH = 320
+INFER_WIDTH = int(os.environ.get("VTO_INFER_WIDTH", 384))
+RPN_PRE_NMS_TOPK_TEST = 300
+RPN_POST_NMS_TOPK_TEST = 100
+MAX_DETECTIONS_PER_IMAGE = 2
 
 LIGHT_DIR = np.array([0.4, -0.6, 1.0], dtype=np.float32)
 LIGHT_DIR /= np.linalg.norm(LIGHT_DIR)
@@ -83,6 +89,12 @@ extractor = None
 batik_cache = {}
 model_ready = False
 model_error = None
+last_timings = {
+    "resize_ms": 0.0,
+    "infer_ms": 0.0,
+    "extract_ms": 0.0,
+    "vto_ms": 0.0,
+}
 
 
 def ensure_model_weights() -> str:
@@ -132,15 +144,14 @@ def compute_normal_map(texture_rgb: np.ndarray, bump_strength: float = BUMP_STRE
 
 
 def generate_fabric_grain(h: int, w: int, freq: int = 12, strength: float = FABRIC_STR) -> np.ndarray:
-    """Hasilkan pola serat kain sintetis untuk realisme tekstur."""
-    x = np.linspace(0, freq * 2 * np.pi, w, dtype=np.float32)
-    y = np.linspace(0, freq * 2 * np.pi, h, dtype=np.float32)
-    X, Y = np.meshgrid(x, y)
-    return np.clip(1.0 + np.sin(X) * np.sin(Y) * strength, 0.8, 1.2).astype(np.float32)
+    """Hasilkan pola serat kain sintetis untuk realisme tekstur (separable 1D)."""
+    sin_x = np.sin(np.linspace(0, freq * 2 * np.pi, w, dtype=np.float32))
+    sin_y = np.sin(np.linspace(0, freq * 2 * np.pi, h, dtype=np.float32))
+    return np.clip(1.0 + np.outer(sin_y, sin_x) * strength, 0.8, 1.2).astype(np.float32)
 
 
 def apply_lighting(warped_normal: np.ndarray) -> np.ndarray:
-    """Hitung pencahayaan Blinn-Phong dari normal map yang sudah di-warp."""
+    """Hitung pencahayaan Blinn-Phong dari normal map."""
     diffuse = np.clip((warped_normal * LIGHT_DIR).sum(axis=-1), 0, 1)
     view_dir = np.array([0.0, 0.0, 1.0], dtype=np.float32)
     half_vec = LIGHT_DIR + view_dir
@@ -149,24 +160,60 @@ def apply_lighting(warped_normal: np.ndarray) -> np.ndarray:
     return np.clip(AMBIENT + DIFFUSE * diffuse + SPECULAR * (spec_dot**SHININESS), 0, 2.0).astype(np.float32)
 
 
+def extract_densepose_fast(instances):
+    """Ekstrak label (uint8), UV (float32), dan boxes_xywh langsung di grid 112x112 secara vectorized."""
+    if not (instances.has("pred_densepose") and instances.has("pred_boxes")) or len(instances) == 0:
+        return None, None
+
+    dp = instances.pred_densepose
+    with torch.inference_mode():
+        coarse_fg = dp.coarse_segm.argmax(dim=1) > 0
+        fine_idx = dp.fine_segm.argmax(dim=1)
+        labels = fine_idx * coarse_fg.to(fine_idx.dtype)
+        idx = labels.unsqueeze(1)
+        fg_f32 = (labels > 0).to(dp.u.dtype)
+        u = torch.gather(dp.u, 1, idx).squeeze(1).clamp(0.0, 1.0) * fg_f32
+        v = torch.gather(dp.v, 1, idx).squeeze(1).clamp(0.0, 1.0) * fg_f32
+
+        boxes = instances.pred_boxes.tensor
+        boxes_xywh = torch.stack(
+            [boxes[:, 0], boxes[:, 1], boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]],
+            dim=1,
+        )
+
+        # Satu transfer bulk ke CPU alih-alih sync per-part / per-orang
+        labels_np = labels.to(torch.uint8).cpu().numpy()
+        u_np = u.cpu().numpy()
+        v_np = v.cpu().numpy()
+        boxes_np = boxes_xywh.cpu().numpy()
+
+    return (labels_np, u_np, v_np), boxes_np
+
+
 def apply_vto(
     frame: np.ndarray,
-    results,
-    boxes_xywh,
-    batik_texture: np.ndarray,
-    normal_map: np.ndarray,
+    dp_arrays,
+    boxes_xywh: np.ndarray,
+    lit_batik_texture: np.ndarray,
+    normal_map: np.ndarray = None,
     scale: float = 1.0,
 ) -> np.ndarray:
-    """Tempelkan tekstur batik ke area pakaian berdasarkan hasil UV DensePose."""
-    if results is None or boxes_xywh is None:
+    """Tempelkan tekstur batik (pre-baked lighting) ke area pakaian berdasarkan hasil UV DensePose."""
+    if dp_arrays is None or boxes_xywh is None or len(boxes_xywh) == 0:
         return frame
 
-    result_frame = frame.copy()
+    labels_all, u_all, v_all = dp_arrays
+    result_frame = None
     h, w = frame.shape[:2]
-    bh, bw = batik_texture.shape[:2]
+    bh, bw = lit_batik_texture.shape[:2]
+    inv_255 = np.float32(1.0 / 255.0)
 
-    for i, result_i in enumerate(results):
-        box = boxes_xywh[i].cpu().numpy()
+    for i in range(len(boxes_xywh)):
+        cloth_112 = CLOTH_LUT[labels_all[i]]
+        if not cloth_112.any():
+            continue
+
+        box = boxes_xywh[i]
         bx = int(box[0] * scale)
         by = int(box[1] * scale)
         bw_box = int(box[2] * scale)
@@ -177,48 +224,48 @@ def apply_vto(
         if aw <= 0 or ah <= 0:
             continue
 
-        labels_raw = result_i.labels.cpu().numpy()
-        uv_raw = result_i.uv.clamp(0, 1).cpu().numpy()
-        labels = cv2.resize(labels_raw.astype(np.float32), (aw, ah), interpolation=cv2.INTER_NEAREST).astype(int)
-        u_map = cv2.resize(uv_raw[0], (aw, ah), interpolation=cv2.INTER_LINEAR)
-        v_map = cv2.resize(uv_raw[1], (aw, ah), interpolation=cv2.INTER_LINEAR)
-
-        cloth_mask = np.zeros((ah, aw), dtype=bool)
-        for part in CLOTH_PARTS:
-            cloth_mask |= labels == part
-        if not cloth_mask.any():
-            continue
+        cloth_mask = cv2.resize(cloth_112, (aw, ah), interpolation=cv2.INTER_NEAREST)
+        u_map = cv2.resize(u_all[i], (aw, ah), interpolation=cv2.INTER_LINEAR)
+        v_map = cv2.resize(v_all[i], (aw, ah), interpolation=cv2.INTER_LINEAR)
 
         map_x = (u_map * (bw - 1)).astype(np.float32)
         map_y = ((1.0 - v_map) * (bh - 1)).astype(np.float32)
-        warped_batik = cv2.remap(batik_texture, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
-        warped_normal = cv2.remap(normal_map, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        warped_batik = cv2.remap(
+            lit_batik_texture,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_WRAP,
+        )
 
-        lighting = apply_lighting(warped_normal)
-        lit_batik = np.clip(warped_batik * np.stack([lighting] * 3, axis=-1), 0, 1)
-        grain = generate_fabric_grain(ah, aw, strength=FABRIC_STR)
-        lit_batik = np.clip(lit_batik * np.stack([grain] * 3, axis=-1), 0, 1)
+        if result_frame is None:
+            result_frame = frame.copy()
+
+        roi_f32 = result_frame[y1:y2, x1:x2].astype(np.float32) * inv_255
+        shade_mul = generate_fabric_grain(ah, aw, strength=FABRIC_STR)
 
         if SHADOW_MIX > 0:
-            orig = frame[y1:y2, x1:x2].astype(np.float32) / 255.0
-            shadow = cv2.GaussianBlur(cv2.cvtColor(orig, cv2.COLOR_BGR2GRAY), (7, 7), 0)
-            multiplier = np.stack([shadow] * 3, axis=-1) * SHADOW_MIX + (1.0 - SHADOW_MIX)
-            blended = np.clip(lit_batik * multiplier, 0, 1)
-        else:
-            blended = lit_batik
+            shadow = cv2.GaussianBlur(cv2.cvtColor(roi_f32, cv2.COLOR_BGR2GRAY), (7, 7), 0)
+            shade_mul = shade_mul * (shadow * SHADOW_MIX + (1.0 - SHADOW_MIX))
 
-        soft_mask = np.clip(cv2.GaussianBlur(cloth_mask.astype(np.float32), (7, 7), 0) * OPACITY, 0, 1)
-        soft_3ch = np.stack([soft_mask] * 3, axis=-1)
-        result_region = result_frame[y1:y2, x1:x2].astype(np.float32) / 255.0
+        blended = np.clip(warped_batik * shade_mul[..., None], 0.0, 1.0)
+        soft_mask = np.clip(
+            cv2.GaussianBlur(cloth_mask.astype(np.float32), (7, 7), 0) * OPACITY,
+            0.0,
+            1.0,
+        )[..., None]
+
         result_frame[y1:y2, x1:x2] = np.clip(
-            (blended * soft_3ch + result_region * (1.0 - soft_3ch)) * 255, 0, 255
+            (blended * soft_mask + roi_f32 * (1.0 - soft_mask)) * 255.0,
+            0.0,
+            255.0,
         ).astype(np.uint8)
 
-    return result_frame
+    return frame if result_frame is None else result_frame
 
 
 def load_batik_texture(name: str):
-    """Muat tekstur batik dan normal map dengan cache di memori."""
+    """Muat tekstur batik dengan lighting Blinn-Phong yang sudah di-prebake di memori."""
     if name in batik_cache:
         return batik_cache[name]
     path = BATIK_PATHS.get(name, BATIK_PATHS["cendrawasih"])
@@ -227,10 +274,12 @@ def load_batik_texture(name: str):
     img = cv2.imread(path)
     if img is None:
         raise ValueError(f"Tidak bisa membaca gambar batik: {path}")
-    texture = img.astype(np.float32) / 255.0
+    texture = img.astype(np.float32) * (1.0 / 255.0)
     nmap = compute_normal_map(texture, BUMP_STRENGTH)
-    batik_cache[name] = (texture, nmap)
-    return texture, nmap
+    lighting = apply_lighting(nmap)
+    lit_texture = np.clip(texture * lighting[..., None], 0.0, 1.0).astype(np.float32)
+    batik_cache[name] = (lit_texture, nmap)
+    return lit_texture, nmap
 
 
 def init_model():
@@ -245,6 +294,12 @@ def init_model():
         cfg.merge_from_file(CONFIG_PATH)
         cfg.MODEL.WEIGHTS = weights_path
         cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = 0.7
+        # Nonaktifkan ResizeShortestEdge bawaan Detectron2 (default 800x1333)
+        # agar frame yang sudah di-resize ke INFER_WIDTH tidak di-upscale balik.
+        cfg.INPUT.MIN_SIZE_TEST = 0
+        cfg.MODEL.RPN.PRE_NMS_TOPK_TEST = RPN_PRE_NMS_TOPK_TEST
+        cfg.MODEL.RPN.POST_NMS_TOPK_TEST = RPN_POST_NMS_TOPK_TEST
+        cfg.TEST.DETECTIONS_PER_IMAGE = MAX_DETECTIONS_PER_IMAGE
 
         if torch.backends.mps.is_available():
             print("[VTO] Menggunakan MPS (Apple Silicon)")
@@ -258,7 +313,6 @@ def init_model():
 
         print("[VTO] Memuat model DensePose (30-60 detik pertama kali)...")
         predictor = DefaultPredictor(cfg)
-        extractor = DensePoseResultExtractor()
 
         print("[VTO] Preloading tekstur batik...")
         for name in BATIK_PATHS:
@@ -278,28 +332,48 @@ def init_model():
 
 def process_frame_image(frame: np.ndarray, batik_name: str):
     """Jalankan inferensi DensePose dan overlay batik pada frame BGR."""
-    batik_texture, normal_map = load_batik_texture(batik_name)
+    global last_timings
+    t0 = time.perf_counter()
+    lit_batik_texture, normal_map = load_batik_texture(batik_name)
     orig_h, orig_w = frame.shape[:2]
-    scale_factor = INFER_WIDTH / orig_w
-    infer_h = max(1, int(orig_h * scale_factor))
-    small_frame = cv2.resize(frame, (INFER_WIDTH, infer_h))
+    if orig_w > INFER_WIDTH:
+        scale_factor = INFER_WIDTH / orig_w
+        infer_h = max(1, int(orig_h * scale_factor))
+        small_frame = cv2.resize(frame, (INFER_WIDTH, infer_h), interpolation=cv2.INTER_AREA)
+    else:
+        scale_factor = 1.0
+        small_frame = frame
+    t1 = time.perf_counter()
 
     detected = False
-    with torch.no_grad():
+    with torch.inference_mode():
         outputs = predictor(small_frame)
+        if torch.backends.mps.is_available():
+            torch.mps.synchronize()
+    t2 = time.perf_counter()
 
+    dp_arrays, boxes_xywh = (None, None)
     if "instances" in outputs:
-        results, boxes_xywh = extractor(outputs["instances"])
-        if results:
-            detected = True
-            result_frame = apply_vto(
-                frame,
-                results,
-                boxes_xywh,
-                batik_texture,
-                normal_map,
-                scale=1.0 / scale_factor,
-            )
-            return result_frame, detected
+        dp_arrays, boxes_xywh = extract_densepose_fast(outputs["instances"])
+    t3 = time.perf_counter()
 
-    return frame, detected
+    result_frame = frame
+    if dp_arrays is not None and boxes_xywh is not None and len(boxes_xywh) > 0:
+        detected = True
+        result_frame = apply_vto(
+            frame,
+            dp_arrays,
+            boxes_xywh,
+            lit_batik_texture,
+            normal_map,
+            scale=1.0 / scale_factor,
+        )
+    t4 = time.perf_counter()
+
+    last_timings = {
+        "resize_ms": round((t1 - t0) * 1000, 1),
+        "infer_ms": round((t2 - t1) * 1000, 1),
+        "extract_ms": round((t3 - t2) * 1000, 1),
+        "vto_ms": round((t4 - t3) * 1000, 1),
+    }
+    return result_frame, detected
