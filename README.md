@@ -1,54 +1,122 @@
-# Nayowa VTO — Backend API (DensePose)
+# Nayowa Batik Papua — Backend API & AI Engine (DensePose)
 
-Backend Virtual Try-On Batik Papua berbasis **DensePose** dan **OpenCV Normal Mapping**.
+Layanan Backend REST API dan mesin *Computer Vision* untuk fitur **Real-Time Virtual Try-On (Coba AR)** pada platform **Nayowa Batik Papua**, dibangun menggunakan **Python**, **PyTorch**, **Detectron2 / DensePose**, dan **OpenCV Normal Mapping**.
 
-## Struktur Direktori
+## Repositori Terkait (Sistem Lengkap)
 
-- `server.py` — HTTP server built-in Python (tanpa dependensi web tambahan, port `8000`)
-- `main.py` — Alternatif server berbasis FastAPI + Uvicorn
-- `vto_core.py` — Modul inti pemrosesan DensePose, *normal mapping*, dan *auto-download* bobot model
-- `densepose/` & `configs/` — Modul dan konfigurasi DensePose
-- `papua/` — Tekstur motif batik Papua (`cendrawasih`, `tifa`, `asmat`, `komoro`)
-- `models/` — Folder penyimpanan bobot model `model_final_162be9.pkl` (di-ignore oleh Git)
+Proyek **Nayowa Batik Papua** terdiri dari dua repositori publik yang saling terintegrasi:
+- **Backend API & AI Virtual Try-On (Repositori ini):** https://github.com/zhihab-cor/nayowa-batik-backend
+- **Frontend Website (React + Vite):** https://github.com/zhihab-cor/nayowa-batik-frontend
 
-## Instalasi
+> **Catatan Database & Model AI:**
+> - Sistem ini **tidak memerlukan database eksternal** (SQL/NoSQL). Seluruh aset tekstur motif batik Papua sudah disertakan langsung di dalam direktori `papua/`.
+> - File bobot model AI DensePose (`model_final_162be9.pkl`, ukuran ~244 MB) tidak disimpan di dalam Git karena melebihi batas ukuran file GitHub, namun **akan diunduh secara otomatis** ke folder `models/` saat server pertama kali dijalankan.
 
-1. Buat dan aktifkan virtual environment Python (disarankan Python 3.10–3.12):
+---
+
+## Prasyarat Sistem
+
+- **Python** versi `3.10`, `3.11`, atau `3.12`
+- **Git** serta *build tools* C/C++ standar (Xcode Command Line Tools di macOS / `build-essential` di Linux) untuk kompilasi `detectron2`
+- Koneksi internet pada saat pertama kali menjalankan server (untuk pengunduhan otomatis bobot model ~244 MB jika belum tersedia di `models/`)
+- Mendukung akselerasi perangkat keras **Apple Silicon (MPS)**, **NVIDIA GPU (CUDA)**, maupun fallback **CPU** secara otomatis
+
+---
+
+## Petunjuk Instalasi & Menjalankan Secara Lokal
+
+1. **Clone repositori backend:**
+   ```bash
+   git clone https://github.com/zhihab-cor/nayowa-batik-backend.git
+   cd nayowa-batik-backend
+   ```
+
+2. **Buat dan aktifkan *virtual environment* Python:**
    ```bash
    python3 -m venv venv
    source venv/bin/activate
    ```
+   *(Untuk pengguna Windows PowerShell: `venv\Scripts\Activate.ps1`)*
 
-2. Install dependensi utama:
+3. **Install dependensi utama Python:**
    ```bash
+   pip install --upgrade pip
    pip install -r requirements.txt
    ```
 
-3. Install `detectron2`:
+4. **Install `detectron2`:**
    ```bash
    pip install --no-build-isolation 'git+https://github.com/facebookresearch/detectron2.git'
    ```
 
-## Menjalankan Server
+5. **Jalankan server Backend VTO (Port `8000`):**
+   Menggunakan skrip bawaan (macOS/Linux):
+   ```bash
+   chmod +x start.sh
+   ./start.sh
+   ```
+   Atau jalankan langsung menggunakan Python:
+   ```bash
+   python server.py
+   ```
+   Atau menggunakan alternatif **FastAPI + Uvicorn**:
+   ```bash
+   python -m uvicorn main:app --host 0.0.0.0 --port 8000
+   ```
 
-```bash
-./start.sh
-```
+6. **Verifikasi Kesiapan Server:**
+   Saat pertama kali dijalankan, tunggu hingga terminal menampilkan `[VTO] ✅ Model siap!`, lalu buka atau uji endpoint kesehatan server:
+   ```bash
+   curl http://localhost:8000/api/health
+   ```
+   Contoh respons ketika model siap:
+   ```json
+   {
+     "status": "ready",
+     "model_ready": true,
+     "error": null,
+     "available_batik": ["cendrawasih", "cendrawasih1", "tifa", "asmat", "komoro"]
+   }
+   ```
 
-Atau langsung dengan Python:
-```bash
-python server.py
-```
-
-Atau menggunakan FastAPI/Uvicorn (jika `fastapi` & `uvicorn` terpasang):
-```bash
-python -m uvicorn main:app --reload --port 8000
-```
-
-> **Catatan Model AI (~244 MB):** File `model_final_162be9.pkl` tidak disertakan di Git karena melebihi batas ukuran file GitHub. Saat server pertama kali dijalankan, `vto_core.py` akan mengunduhnya otomatis ke `models/model_final_162be9.pkl`. Anda juga dapat mengunduhnya manual dari:
+> **Unduh Manual Bobot Model (Opsional):** Jika ingin mengunduh bobot model secara manual sebelum menjalankan server, simpan berkas berikut ke `models/model_final_162be9.pkl`:
 > https://dl.fbaipublicfiles.com/densepose/densepose_rcnn_R_50_FPN_s1x/165712039/model_final_162be9.pkl
 
-## Endpoint API
+---
 
-- `GET /api/health` — Cek status kesiapan model & daftar motif batik
-- `POST /api/process` — Kirim `{ "image": "<base64>", "batik": "cendrawasih" }` untuk memproses frame
+## Spesifikasi Endpoint API
+
+| Method | Endpoint | Deskripsi |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Memeriksa status kesiapan model DensePose (`loading` / `ready` / `error`), daftar motif batik yang tersedia, serta metrik performa inferensi. |
+| `POST` | `/api/process` | Menerima JSON `{ "image": "<base64_jpeg>", "batik": "cendrawasih" }` dan mengembalikan *frame* hasil *Virtual Try-On* dalam format *base64* beserta telemetri waktu pemrosesan. |
+
+---
+
+## Struktur Direktori Utama
+
+```text
+nayowa-batik-backend/
+├── server.py         # HTTP server ringan berbasis Python http.server (port 8000)
+├── main.py           # Alternatif server REST API berbasis FastAPI + Uvicorn
+├── vto_core.py       # Mesin inti inferensi DensePose, caching, normal mapping, & auto-download model
+├── start.sh          # Skrip peluncur cepat server backend
+├── requirements.txt  # Daftar dependensi paket Python
+├── papua/            # Aset tekstur motif batik Papua (cendrawasih, tifa, asmat, komoro)
+├── configs/          # Konfigurasi arsitektur model DensePose R-50 FPN
+├── densepose/        # Modul pemetaan permukaan tubuh 3D DensePose (Detectron2)
+└── models/           # Lokasi penyimpanan bobot model_final_162be9.pkl (otomatis dibuat/diunduh)
+```
+
+---
+
+## Lisensi & Kredit Komponen Pihak Ketiga
+
+Proyek ini menggunakan pustaka dan modul *open-source* pihak ketiga sesuai dengan ketentuan lisensi masing-masing:
+
+- **[Detectron2 & DensePose](https://github.com/facebookresearch/detectron2/tree/main/projects/DensePose)** (termasuk modul pada direktori `densepose/` dan `configs/`, Copyright © Facebook, Inc. / Meta Platforms, Inc. and its affiliates) — **Apache License 2.0**
+- **[OpenCV (`opencv-python`)](https://opencv.org/)** — **Apache License 2.0**
+- **[PyTorch](https://pytorch.org/)** — **BSD-3-Clause License**
+- **[NumPy](https://numpy.org/)** — **BSD-3-Clause License**
+- **[FastAPI](https://fastapi.tiangolo.com/), [Uvicorn](https://www.uvicorn.org/), & [Pydantic](https://docs.pydantic.dev/)** — **MIT / BSD-3-Clause License**
+- **[Pillow (PIL Fork)](https://python-pillow.org/)** — **MIT-CMU License**
