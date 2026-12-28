@@ -53,9 +53,76 @@ CONFIG_PATH = (
 
 # ── Bagian tubuh untuk baju (1-2: Torso, 15-22: Lengan) ─────────────────────
 CLOTH_PARTS = {1, 2, 15, 16, 17, 18, 19, 20, 21, 22}
+TORSO_PARTS = (1, 2)
+THIGH_PARTS = (7, 8, 9, 10)
 CLOTH_LUT = np.zeros(25, dtype=np.uint8)
 for _part in CLOTH_PARTS:
     CLOTH_LUT[_part] = 1
+_MASK_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+
+def _flatten_torso_hem(labels_112: np.ndarray, cloth_112: np.ndarray, u_112: np.ndarray, v_112: np.ndarray):
+    """Ratakan tepi bawah torso agar membentuk garis hem baju horizontal (bukan bentuk V selangkangan)."""
+    torso = (labels_112 == 1) | (labels_112 == 2)
+    thighs = (
+        (labels_112 == 7)
+        | (labels_112 == 8)
+        | (labels_112 == 9)
+        | (labels_112 == 10)
+    )
+    if not (torso.any() and thighs.any()):
+        return cloth_112, u_112, v_112
+
+    torso_rows = np.where(torso.any(axis=1))[0]
+    torso_top, torso_bot = int(torso_rows[0]), int(torso_rows[-1])
+    torso_h = torso_bot - torso_top + 1
+    if torso_h < 12:
+        return cloth_112, u_112, v_112
+
+    # Cari baris pinggul (awal paha muncul di paruh bawah torso)
+    lower_start = torso_top + torso_h // 2
+    thigh_rows = np.where(thighs[lower_start:].any(axis=1))[0]
+    if len(thigh_rows) == 0:
+        return cloth_112, u_112, v_112
+
+    y_hip = lower_start + int(thigh_rows[0])
+    if y_hip >= torso_bot or y_hip <= torso_top + 2:
+        return cloth_112, u_112, v_112
+
+    # Garis hem baju horizontal sedikit di bawah lipatan pinggul (~35% kedalaman V)
+    y_hem = y_hip + max(1, int((torso_bot - y_hip) * 0.35))
+    y_hem = min(y_hem, torso_bot)
+
+    cloth_out = cloth_112.copy()
+    u_out = u_112.copy()
+    v_out = v_112.copy()
+
+    # 1) Potong ujung V torso di bawah y_hem (biarkan lengan tetap utuh)
+    if y_hem + 1 < 112:
+        v_tip = torso[y_hem + 1 :]
+        cloth_out[y_hem + 1 :][v_tip] = 0
+
+    # 2) Isi sudut pinggul kiri/kanan (area paha dalam lebar pinggang) antara y_hip..y_hem
+    ref_row = max(torso_top, y_hip - 1)
+    ref_cols = np.where(torso[ref_row])[0]
+    if len(ref_cols) >= 4:
+        x_left, x_right = int(ref_cols[0]), int(ref_cols[-1])
+        # Estimasi gradien vertikal v agar motif lanjut alami ke bawah
+        prev_row = max(torso_top, ref_row - 1)
+        dv = float(np.median(v_112[ref_row, ref_cols] - v_112[prev_row, ref_cols]))
+        if abs(dv) > 0.05:
+            dv = -0.012
+        for r in range(y_hip, y_hem + 1):
+            fill_mask = np.zeros(112, dtype=bool)
+            fill_mask[x_left : x_right + 1] = thighs[r, x_left : x_right + 1]
+            if fill_mask.any():
+                cloth_out[r, fill_mask] = 1
+                u_out[r, fill_mask] = u_112[ref_row, fill_mask]
+                v_out[r, fill_mask] = np.clip(
+                    v_112[ref_row, fill_mask] + dv * (r - ref_row), 0.0, 1.0
+                )
+
+    return cloth_out, u_out, v_out
 
 # ── Parameter rendering ──────────────────────────────────────────────────────
 BUMP_STRENGTH = 1.8
@@ -66,9 +133,9 @@ SHININESS = 24
 FABRIC_STR = 0.05
 OPACITY = 0.95
 SHADOW_MIX = 0.25
-INFER_WIDTH = int(os.environ.get("VTO_INFER_WIDTH", 384))
-RPN_PRE_NMS_TOPK_TEST = 300
-RPN_POST_NMS_TOPK_TEST = 100
+INFER_WIDTH = int(os.environ.get("VTO_INFER_WIDTH", 512))
+RPN_PRE_NMS_TOPK_TEST = 400
+RPN_POST_NMS_TOPK_TEST = 150
 MAX_DETECTIONS_PER_IMAGE = 2
 
 LIGHT_DIR = np.array([0.4, -0.6, 1.0], dtype=np.float32)
@@ -81,6 +148,8 @@ BATIK_PATHS = {
     "tifa": os.path.join(PAPUA_DIR, "tifa honai.jpg"),
     "asmat": os.path.join(PAPUA_DIR, "batik asmat.jpg"),
     "komoro": os.path.join(PAPUA_DIR, "batik komoro.jpg"),
+    "sentani": os.path.join(PAPUA_DIR, "batik sentani.jpg"),
+    "raja_ampat": os.path.join(PAPUA_DIR, "batik raja ampat.jpg"),
 }
 
 # ── Global state ─────────────────────────────────────────────────────────────
@@ -213,6 +282,10 @@ def apply_vto(
         if not cloth_112.any():
             continue
 
+        cloth_112, u_112, v_112 = _flatten_torso_hem(
+            labels_all[i], cloth_112, u_all[i], v_all[i]
+        )
+
         box = boxes_xywh[i]
         bx = int(box[0] * scale)
         by = int(box[1] * scale)
@@ -224,9 +297,27 @@ def apply_vto(
         if aw <= 0 or ah <= 0:
             continue
 
-        cloth_mask = cv2.resize(cloth_112, (aw, ah), interpolation=cv2.INTER_NEAREST)
-        u_map = cv2.resize(u_all[i], (aw, ah), interpolation=cv2.INTER_LINEAR)
-        v_map = cv2.resize(v_all[i], (aw, ah), interpolation=cv2.INTER_LINEAR)
+        # Tutup celah tipis antar-part (dada-bahu) pada grid 112x112
+        cloth_closed = cv2.morphologyEx(cloth_112, cv2.MORPH_CLOSE, _MASK_CLOSE_KERNEL)
+        cloth_f32 = cloth_closed.astype(np.float32)
+
+        # Normalized bilinear resize agar UV tepi tidak ketarik ke (0, 0)
+        fg_112 = cloth_112.astype(np.float32)
+        w_uv = cv2.resize(fg_112, (aw, ah), interpolation=cv2.INTER_LINEAR)
+        inv_w = 1.0 / np.maximum(w_uv, 1e-4)
+        u_map = np.clip(
+            cv2.resize(u_112 * fg_112, (aw, ah), interpolation=cv2.INTER_LINEAR) * inv_w,
+            0.0,
+            1.0,
+        )
+        v_map = np.clip(
+            cv2.resize(v_112 * fg_112, (aw, ah), interpolation=cv2.INTER_LINEAR) * inv_w,
+            0.0,
+            1.0,
+        )
+
+        # Resize mask dengan INTER_LINEAR (anti-jagged) lalu feathering halus
+        cloth_mask = cv2.resize(cloth_f32, (aw, ah), interpolation=cv2.INTER_LINEAR)
 
         map_x = (u_map * (bw - 1)).astype(np.float32)
         map_y = ((1.0 - v_map) * (bh - 1)).astype(np.float32)
@@ -250,7 +341,7 @@ def apply_vto(
 
         blended = np.clip(warped_batik * shade_mul[..., None], 0.0, 1.0)
         soft_mask = np.clip(
-            cv2.GaussianBlur(cloth_mask.astype(np.float32), (7, 7), 0) * OPACITY,
+            cv2.GaussianBlur(cloth_mask, (5, 5), 0) * OPACITY,
             0.0,
             1.0,
         )[..., None]
