@@ -75,9 +75,11 @@ Proyek **Nayowa Batik Papua** terdiri dari dua repositori publik yang saling ter
      "status": "ready",
      "model_ready": true,
      "error": null,
-     "available_batik": ["cendrawasih", "cendrawasih1", "tifa", "asmat", "komoro"]
+     "available_batik": ["cendrawasih", "cendrawasih1", "tifa", "asmat", "komoro", "sentani", "raja_ampat"]
    }
    ```
+
+> **Penyesuaian Performa (Opsional):** Resolusi inferensi bawaan adalah `VTO_INFER_WIDTH=512` (optimal untuk GPU/Apple Silicon MPS). Jika dijalankan pada perangkat CPU dengan spesifikasi terbatas, Anda dapat menurunkannya (misalnya `VTO_INFER_WIDTH=384 python server.py`) agar latensi tetap ringan.
 
 > **Unduh Manual Bobot Model (Opsional):** Jika ingin mengunduh bobot model secara manual sebelum menjalankan server, simpan berkas berikut ke `models/model_final_162be9.pkl`:
 > https://dl.fbaipublicfiles.com/densepose/densepose_rcnn_R_50_FPN_s1x/165712039/model_final_162be9.pkl
@@ -102,7 +104,7 @@ nayowa-batik-backend/
 ├── vto_core.py       # Mesin inti inferensi DensePose, caching, normal mapping, & auto-download model
 ├── start.sh          # Skrip peluncur cepat server backend
 ├── requirements.txt  # Daftar dependensi paket Python
-├── papua/            # Aset tekstur motif batik Papua (cendrawasih, tifa, asmat, komoro)
+├── papua/            # Aset tekstur motif batik Papua (cendrawasih, tifa, asmat, komoro, sentani, raja_ampat)
 ├── configs/          # Konfigurasi arsitektur model DensePose R-50 FPN
 ├── densepose/        # Modul pemetaan permukaan tubuh 3D DensePose (Detectron2)
 └── models/           # Lokasi penyimpanan bobot model_final_162be9.pkl (otomatis dibuat/diunduh)
